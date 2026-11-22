@@ -543,6 +543,42 @@ def test_non_clean_scanner_verdicts_never_store_accessible_content(
 
 
 
+def test_unexpected_scanner_error_does_not_leak_to_logs(monkeypatch, caplog) -> None:
+    secret_marker = "PRIVATE_SCANNER_DIAGNOSTIC_7C4"
+
+    class UnexpectedScanner:
+        def scan(self, content: bytes) -> None:
+            raise RuntimeError(secret_marker)
+
+    token = _token("scanner-log-safety@example.com")
+    document_id = _post_document(token).json()["id"]
+    monkeypatch.setattr(documents_api, "malware_scanner", UnexpectedScanner())
+
+    with caplog.at_level("ERROR", logger=documents_api.logger.name):
+        response = _upload_document(token, document_id)
+
+    assert response.status_code == 503
+    assert secret_marker not in response.text
+    assert secret_marker not in caplog.text
+    assert any(
+        record.message == "Document malware scan failed"
+        and getattr(record, "document_id", None) == document_id
+        and record.exc_info is None
+        and record.stack_info is None
+        for record in caplog.records
+    )
+    db = SessionLocal()
+    try:
+        saved = db.query(Document).filter(Document.id == document_id).one()
+        assert saved.malware_scan_status == DOCUMENT_SCAN_FAILED
+        assert saved.storage_state == "FAILED"
+        assert saved.storage_reference_encrypted is None
+        assert saved.encryption_key_reference_encrypted is None
+        assert secret_marker not in str(saved.malware_scan_error_code)
+    finally:
+        db.close()
+
+
 def test_interrupted_malware_scanner_never_exposes_document_content(monkeypatch) -> None:
     class SyntheticProcessInterruption(BaseException):
         pass

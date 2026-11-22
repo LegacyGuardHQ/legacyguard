@@ -42,6 +42,8 @@ from app.models.document import (
     DOCUMENT_SCAN_SCANNING,
     DOCUMENT_SCAN_DETECTED,
     DOCUMENT_SCAN_FAILED,
+    DOCUMENT_STORAGE_PENDING,
+    DOCUMENT_STORAGE_FAILED,
     DOCUMENT_STORAGE_STORED,
     Document,
 )
@@ -224,6 +226,33 @@ def test_injected_text_provider_never_reads_non_clean_document(scan_status: str)
     try:
         document = db.query(Document).filter(Document.id == document_id).one()
         document.malware_scan_status = scan_status
+        db.commit()
+        orchestrator = DiscoveryOrchestrator(
+            text_provider=provider,
+            discovery_engine=engine,
+            privacy_service=FakePrivacyService(),
+        )
+        with pytest.raises(DiscoveryOrchestrationError, match="Discovery scan failed"):
+            orchestrator.run_scan(db, user_id="user-1", document_ids=[document_id])
+        assert provider.called is False
+        assert engine.called is False
+        assert db.query(EvidenceFinding).count() == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "storage_state",
+    [DOCUMENT_STORAGE_PENDING, DOCUMENT_STORAGE_FAILED],
+)
+def test_injected_text_provider_never_reads_non_stored_clean_document(storage_state: str) -> None:
+    _user_id, document_id = _create_user_and_document()
+    db = SessionLocal()
+    provider = FakeTextProvider()
+    engine = FakeDiscoveryEngine()
+    try:
+        document = db.query(Document).filter(Document.id == document_id).one()
+        document.storage_state = storage_state
         db.commit()
         orchestrator = DiscoveryOrchestrator(
             text_provider=provider,

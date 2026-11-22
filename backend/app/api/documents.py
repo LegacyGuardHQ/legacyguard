@@ -483,7 +483,7 @@ async def upload_encrypted_document_content(
                 error_code="MALWARE_SCAN_FAILED",
             )
             _mark_upload_failed(db, document.id, attempt_id, "MALWARE_SCAN_FAILED")
-            logger.exception("Document malware scan failed", extra={"document_id": document.id})
+            logger.error("Document malware scan failed", extra={"document_id": document.id})
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Document malware scanning is unavailable",
