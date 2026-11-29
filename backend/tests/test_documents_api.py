@@ -36,10 +36,24 @@ from app.models.discovery_scan_document import (
     DISCOVERY_DOCUMENT_WARNING_UNSUPPORTED_EXTRACTION,
     DiscoveryScanDocument,
 )
-from app.models.document import Document
-from app.services.discovery_orchestrator import DISCOVERY_FAILED, DiscoveryOrchestrator, EncryptedDocumentTextProvider
+from app.models.document import (
+    DOCUMENT_SCAN_CLEAN,
+    DOCUMENT_SCAN_DETECTED,
+    DOCUMENT_SCAN_FAILED,
+    DOCUMENT_SCAN_NOT_SCANNED,
+    DOCUMENT_SCAN_SCANNING,
+    DOCUMENT_STORAGE_STORED,
+    Document,
+)
+from app.services.discovery_orchestrator import (
+    DISCOVERY_FAILED,
+    DiscoveryOrchestrationError,
+    DiscoveryOrchestrator,
+    EncryptedDocumentTextProvider,
+)
 from app.services.document_storage import DocumentIntegrityError, StorageWriteResult
 from app.services.document_validation import DocumentValidationError, MAX_DOCUMENT_BYTES
+from app.services.document_validation import MalwareDetectedError, MalwareScanUnavailableError
 from app.services.rate_limit import rate_limiter
 
 client = TestClient(app)
@@ -139,6 +153,21 @@ class OpaqueMemoryStorage:
 
     def delete_permanently(self, locator: str) -> None:
         self.blobs.pop(locator, None)
+
+
+class CleanScanner:
+    def scan(self, content: bytes) -> None:
+        return None
+
+
+class DetectedScanner:
+    def scan(self, content: bytes) -> None:
+        raise MalwareDetectedError("synthetic detection")
+
+
+class FailedScanner:
+    def scan(self, content: bytes) -> None:
+        raise MalwareScanUnavailableError("synthetic scanner failure")
 
 
 def test_authenticated_user_creates_metadata_only_document_and_user_id_server_side() -> None:
@@ -421,6 +450,26 @@ def test_production_upload_rejects_missing_malware_scanner(monkeypatch) -> None:
         db.close()
 
 
+def test_upload_without_scanner_remains_inaccessible_to_discovery(monkeypatch) -> None:
+    token = _token("upload-unscanned-gate@example.com")
+    document = _post_document(token)
+    document_id = document.json()["id"]
+    monkeypatch.setattr(documents_api, "malware_scanner", None)
+
+    response = _upload_document(token, document_id)
+
+    assert response.status_code == 200
+    db = SessionLocal()
+    try:
+        saved = db.query(Document).filter(Document.id == document_id).one()
+        assert saved.storage_state == DOCUMENT_STORAGE_STORED
+        assert saved.malware_scan_status == DOCUMENT_SCAN_NOT_SCANNED
+        with pytest.raises(DiscoveryOrchestrationError, match="eligible storage state"):
+            EncryptedDocumentTextProvider().get_text(saved)
+    finally:
+        db.close()
+
+
 def test_production_upload_scans_before_encryption_and_storage(monkeypatch) -> None:
     class RecordingScanner:
         def __init__(self) -> None:
@@ -445,9 +494,149 @@ def test_production_upload_scans_before_encryption_and_storage(monkeypatch) -> N
         assert response.status_code == 200
         assert scanner.scanned == [plaintext]
         locator = _storage_locator(document_id)
+        db = SessionLocal()
+        try:
+            saved = db.query(Document).filter(Document.id == document_id).one()
+            assert saved.malware_scan_status == DOCUMENT_SCAN_CLEAN
+            assert saved.malware_scanner == "RecordingScanner"
+            assert saved.malware_scan_error_code is None
+        finally:
+            db.close()
     finally:
         if locator is not None:
             documents_api.document_storage.delete_permanently(locator)
+
+
+@pytest.mark.parametrize(
+    ("scanner", "expected_status", "expected_http_status"),
+    [
+        (DetectedScanner(), DOCUMENT_SCAN_DETECTED, 422),
+        (FailedScanner(), DOCUMENT_SCAN_FAILED, 503),
+    ],
+)
+def test_non_clean_scanner_verdicts_never_store_accessible_content(
+    monkeypatch,
+    scanner,
+    expected_status,
+    expected_http_status,
+) -> None:
+    token = _token(f"upload-non-clean-{expected_status}@example.com")
+    document = _post_document(token)
+    document_id = document.json()["id"]
+    monkeypatch.setattr(documents_api, "malware_scanner", scanner)
+
+    response = _upload_document(token, document_id)
+
+    assert response.status_code == expected_http_status
+    assert "synthetic" not in response.text
+    db = SessionLocal()
+    try:
+        saved = db.query(Document).filter(Document.id == document_id).one()
+        assert saved.malware_scan_status == expected_status
+        assert saved.storage_state == "FAILED"
+        assert saved.storage_reference_encrypted is None
+        assert saved.encryption_key_reference_encrypted is None
+        assert "synthetic" not in str(saved.malware_scan_error_code)
+    finally:
+        db.close()
+
+
+
+
+def test_unexpected_scanner_error_does_not_leak_to_logs(monkeypatch, caplog) -> None:
+    secret_marker = "PRIVATE_SCANNER_DIAGNOSTIC_7C4"
+
+    class UnexpectedScanner:
+        def scan(self, content: bytes) -> None:
+            raise RuntimeError(secret_marker)
+
+    token = _token("scanner-log-safety@example.com")
+    document_id = _post_document(token).json()["id"]
+    monkeypatch.setattr(documents_api, "malware_scanner", UnexpectedScanner())
+
+    with caplog.at_level("ERROR", logger=documents_api.logger.name):
+        response = _upload_document(token, document_id)
+
+    assert response.status_code == 503
+    assert secret_marker not in response.text
+    assert secret_marker not in caplog.text
+    assert any(
+        record.message == "Document malware scan failed"
+        and getattr(record, "document_id", None) == document_id
+        and record.exc_info is None
+        and record.stack_info is None
+        for record in caplog.records
+    )
+    db = SessionLocal()
+    try:
+        saved = db.query(Document).filter(Document.id == document_id).one()
+        assert saved.malware_scan_status == DOCUMENT_SCAN_FAILED
+        assert saved.storage_state == "FAILED"
+        assert saved.storage_reference_encrypted is None
+        assert saved.encryption_key_reference_encrypted is None
+        assert secret_marker not in str(saved.malware_scan_error_code)
+    finally:
+        db.close()
+
+
+def test_interrupted_malware_scanner_never_exposes_document_content(monkeypatch) -> None:
+    class SyntheticProcessInterruption(BaseException):
+        pass
+
+    class InterruptedScanner:
+        def scan(self, content: bytes) -> None:
+            raise SyntheticProcessInterruption("synthetic worker termination")
+
+    token = _token("upload-interrupted-scanner@example.com")
+    document_id = _post_document(token).json()["id"]
+    monkeypatch.setattr(documents_api, "malware_scanner", InterruptedScanner())
+
+    # Starlette/AnyIO wraps abrupt BaseException failures in a task-group
+    # exception group. Verify the actual scanner interruption is present.
+    with pytest.raises(BaseExceptionGroup) as interruption:
+        _upload_document(token, document_id)
+    assert any(
+        isinstance(exc, SyntheticProcessInterruption)
+        for exc in interruption.value.exceptions
+    )
+
+    db = SessionLocal()
+    try:
+        saved = db.query(Document).filter(Document.id == document_id).one()
+        # Process termination can strand SCANNING until recovery exists, but
+        # must never record CLEAN or commit a readable storage reference.
+        assert saved.malware_scan_status == DOCUMENT_SCAN_SCANNING
+        assert saved.storage_state != DOCUMENT_STORAGE_STORED
+        assert saved.storage_reference_encrypted is None
+        assert saved.encryption_key_reference_encrypted is None
+        with pytest.raises(DiscoveryOrchestrationError, match="eligible storage state"):
+            EncryptedDocumentTextProvider().get_text(saved)
+    finally:
+        db.close()
+
+
+def test_clean_verdict_does_not_authorize_modified_ciphertext(monkeypatch) -> None:
+    storage = OpaqueMemoryStorage()
+    monkeypatch.setattr(documents_api, "document_storage", storage)
+    monkeypatch.setattr(documents_api, "malware_scanner", CleanScanner())
+    monkeypatch.setattr(documents_api, "_trigger_discovery_scan_after_upload", lambda *args, **kwargs: None)
+    token = _token("upload-ciphertext-binding@example.com")
+    document_id = _post_document(token).json()["id"]
+
+    assert _upload_document(token, document_id).status_code == 200
+    db = SessionLocal()
+    try:
+        saved = db.query(Document).filter(Document.id == document_id).one()
+        assert saved.malware_scan_status == DOCUMENT_SCAN_CLEAN
+        locator = saved.get_storage_reference()
+        assert locator is not None
+        original = storage.blobs[locator]
+        storage.blobs[locator] = bytes([original[0] ^ 1]) + original[1:]
+
+        with pytest.raises(DocumentIntegrityError, match="checksum mismatch"):
+            EncryptedDocumentTextProvider(storage=storage).get_text(saved)
+    finally:
+        db.close()
 
 
 def test_upload_storage_builder_uses_configured_root(monkeypatch, tmp_path) -> None:
@@ -585,6 +774,7 @@ def test_upload_stores_encrypted_bytes_and_recoverable_plaintext() -> None:
 def test_upload_and_discovery_use_non_derivable_authoritative_locator(monkeypatch) -> None:
     storage = OpaqueMemoryStorage()
     monkeypatch.setattr(documents_api, "document_storage", storage)
+    monkeypatch.setattr(documents_api, "malware_scanner", CleanScanner())
     monkeypatch.setattr(documents_api, "_trigger_discovery_scan_after_upload", lambda *args, **kwargs: None)
     token = _token("opaque-storage@example.com")
     document_id = _post_document(
@@ -749,7 +939,8 @@ def test_upload_database_failure_after_storage_triggers_cleanup(monkeypatch) -> 
         db.close()
 
 
-def test_upload_triggers_discovery_scan_for_text_document() -> None:
+def test_upload_triggers_discovery_scan_for_text_document(monkeypatch) -> None:
+    monkeypatch.setattr(documents_api, "malware_scanner", CleanScanner())
     token = _token("upload-discovery@example.com")
     document = _post_document(token, original_filename="statement.txt", mime_type="text/plain", file_size=32)
     assert document.status_code == 201
@@ -831,7 +1022,8 @@ def test_upload_does_not_bypass_existing_active_scan_limit() -> None:
         documents_api.document_storage.delete_permanently(_storage_locator(document_id))
 
 
-def test_upload_still_succeeds_when_discovery_extraction_unsupported() -> None:
+def test_upload_still_succeeds_when_discovery_extraction_unsupported(monkeypatch) -> None:
+    monkeypatch.setattr(documents_api, "malware_scanner", CleanScanner())
     token = _token("upload-discovery-pdf@example.com")
     document = _post_document(token)
     assert document.status_code == 201
@@ -1017,6 +1209,12 @@ def test_background_discovery_recovers_stale_running_scan_without_duplicate_arti
 
     db = SessionLocal()
     try:
+        # Recovery test uses a stub provider: simulate a previously cleared
+        # document so recovery behavior, not eligibility rejection, is tested.
+        stored_document = db.query(Document).filter(Document.id == document_id).one()
+        stored_document.storage_state = DOCUMENT_STORAGE_STORED
+        stored_document.malware_scan_status = DOCUMENT_SCAN_CLEAN
+        db.commit()
         scan = documents_api.discovery_scan_executor.create_pending(db, user_id=user_id)
         scan_id = scan.id
         scan.status = DISCOVERY_SCAN_STATUS_RUNNING
