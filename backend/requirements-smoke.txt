@@ -1,4 +1,4 @@
 -r requirements.txt
 
 # Isolated synthetic deployment-smoke dependency; not required by the runtime.
-httpx==0.28.1
+httpx==0.29.0
